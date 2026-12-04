@@ -662,6 +662,20 @@ export async function movePlaylistTrack({
   });
 }
 
+export async function syncPlaylist({ id }: { id: string }): Promise<void> {
+  try {
+    await apiRequest(`/api/v1/playlists/${encodeURIComponent(id)}/sync`, {
+      method: "POST",
+    });
+  } catch (err: unknown) {
+    // Non-bound local playlists return 400 ("playlist is not provider-bound");
+    // still allow refreshing the local view without failing.
+    if ((err as { status?: number })?.status !== 400) {
+      throw err;
+    }
+  }
+}
+
 export async function recent(): Promise<Track[]> {
   const res = await apiRequest<{
     history?: Array<{ track_ref: string; title: string; artist?: string }>;

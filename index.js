@@ -406,6 +406,11 @@ function ensureRoomSync(roomId) {
   const gen = activeGen;
   runWsLoop(gen, roomId);
 }
+function getWsQueueEntries(roomId) {
+  if (!wsReady || activeRoomId !== roomId)
+    return null;
+  return latestQueue;
+}
 function getWsRemoteState(roomId) {
   if (!wsReady || activeRoomId !== roomId || !latestPlayback) {
     return;
@@ -1165,6 +1170,17 @@ async function movePlaylistTrack({
     body: { to_ord: dst.ord }
   });
 }
+async function syncPlaylist({ id }) {
+  try {
+    await apiRequest(`/api/v1/playlists/${encodeURIComponent(id)}/sync`, {
+      method: "POST"
+    });
+  } catch (err) {
+    if (err?.status !== 400) {
+      throw err;
+    }
+  }
+}
 async function recent() {
   const res = await apiRequest("/api/v1/history", { query: { requester: "me", limit: 50 } });
   const seen = new Set;
@@ -1473,7 +1489,68 @@ async function remoteEnqueue({ ids }) {
     body: ids.length === 1 ? { track_ref: ids[0] } : { track_refs: ids.slice(0, 100) }
   });
 }
+async function remoteSkip() {
+  const roomId = await resolveActiveRoomId();
+  try {
+    await apiRequest(`/api/v1/rooms/${encodeURIComponent(roomId)}/playback/skip`, {
+      method: "POST"
+    });
+  } catch (err) {
+    if (err?.status !== 409)
+      throw err;
+  }
+}
+async function resolveQueueEntryId(roomId, index, trackId) {
+  let queue = getWsQueueEntries(roomId);
+  if (!queue) {
+    const snap = await apiRequest(`/api/v1/rooms/${encodeURIComponent(roomId)}/state`);
+    queue = snap.queue || [];
+  }
+  const byIdx = queue[index];
+  if (byIdx && (!trackId || byIdx.track_ref === trackId)) {
+    return byIdx.entry_id;
+  }
+  if (trackId) {
+    const byTrack = queue.find((e) => e.track_ref === trackId);
+    if (byTrack)
+      return byTrack.entry_id;
+  }
+  return byIdx?.entry_id || null;
+}
+async function remoteRemoveQueue({
+  index,
+  trackId
+}) {
+  const roomId = await resolveActiveRoomId();
+  const entryId = await resolveQueueEntryId(roomId, index, trackId);
+  if (!entryId)
+    return;
+  await apiRequest(`/api/v1/rooms/${encodeURIComponent(roomId)}/queue/${encodeURIComponent(entryId)}`, { method: "DELETE" });
+}
+async function remoteMoveQueue({
+  from,
+  to,
+  trackId
+}) {
+  const roomId = await resolveActiveRoomId();
+  const entryId = await resolveQueueEntryId(roomId, from, trackId);
+  if (!entryId)
+    return;
+  await apiRequest(`/api/v1/rooms/${encodeURIComponent(roomId)}/queue/${encodeURIComponent(entryId)}`, { method: "PATCH", body: { to_index: Math.max(0, to) } });
+}
+async function remoteClearQueue() {
+  const roomId = await resolveActiveRoomId();
+  try {
+    await apiRequest(`/api/v1/rooms/${encodeURIComponent(roomId)}/queue`, {
+      method: "DELETE"
+    });
+  } catch (err) {
+    if (err?.status !== 409)
+      throw err;
+  }
+}
 export {
+  syncPlaylist,
   stream,
   stations,
   stationNext,
@@ -1487,12 +1564,16 @@ export {
   remoteVolume,
   remoteUse,
   remoteState,
+  remoteSkip,
   remoteSeek,
   remoteResume,
+  remoteRemoveQueue,
   remotePlay,
   remotePause,
+  remoteMoveQueue,
   remoteEnqueue,
   remoteDevices,
+  remoteClearQueue,
   recent,
   playlists,
   playlist,

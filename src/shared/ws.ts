@@ -77,6 +77,11 @@ export function ensureRoomSync(roomId: string): void {
   void runWsLoop(gen, roomId);
 }
 
+export function getWsQueueEntries(roomId: string): YuzuQueueEntry[] | null {
+  if (!wsReady || activeRoomId !== roomId) return null;
+  return latestQueue;
+}
+
 export function getWsRemoteState(roomId: string): RemoteState | null | undefined {
   if (!wsReady || activeRoomId !== roomId || !latestPlayback) {
     return undefined; // Caller should fall back to HTTP state.
