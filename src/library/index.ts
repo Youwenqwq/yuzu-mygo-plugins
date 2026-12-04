@@ -25,6 +25,7 @@ import {
   removeFromPlaylist,
   renamePlaylist,
   search,
+  searchFilters,
   stationNext,
   stations,
 } from "../shared/catalog";
@@ -48,6 +49,7 @@ export {
   removeFromPlaylist,
   renamePlaylist,
   search,
+  searchFilters,
   signIn,
   signOut,
   stationNext,

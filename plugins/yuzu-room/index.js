@@ -556,10 +556,25 @@ async function browse({ page }) {
   }
   throw fail("unavailable", `Unknown page: ${page}`);
 }
+async function searchFilters() {
+  const providers = await getEnabledProviders().catch(() => []);
+  if (providers.length < 2)
+    return [];
+  const ids = providers.map((p) => p.id);
+  ids.sort((a, b) => {
+    const diff = providerOrder(a) - providerOrder(b);
+    return diff !== 0 ? diff : a.localeCompare(b);
+  });
+  return [
+    { id: "", label: host.t("All") },
+    ...ids.map((id) => ({ id, label: PROVIDER_LABELS[id] || id.toUpperCase() }))
+  ];
+}
 async function search({
   query,
   kind,
-  offset = 0
+  offset = 0,
+  filter = ""
 }) {
   if (!query?.trim())
     return {};
@@ -569,7 +584,7 @@ async function search({
   const parsed = parseSearchQuery(query, enabled.map((p) => p.id));
   const cleanQuery = parsed.query;
   const limit = 25;
-  const providers = await resolveSearchProviders(parsed.forcedProvider);
+  const providers = await resolveSearchProviders(parsed.forcedProvider || filter || undefined);
   if (kind === "tracks") {
     const results2 = await Promise.allSettled(providers.map((provider) => apiRequest("/api/v1/search", {
       query: { q: cleanQuery, provider, category: "song", limit, offset }
@@ -1168,12 +1183,22 @@ async function remoteVolume({ percent }) {
     body: { volume: clamped }
   });
 }
+async function remoteEnqueue({ ids }) {
+  if (!ids || ids.length === 0)
+    return;
+  const roomId = await resolveActiveRoomId();
+  await apiRequest(`/api/v1/rooms/${encodeURIComponent(roomId)}/queue`, {
+    method: "POST",
+    body: ids.length === 1 ? { track_ref: ids[0] } : { track_refs: ids.slice(0, 100) }
+  });
+}
 export {
   stations,
   stationNext,
   signOut,
   signIn,
   setSetting,
+  searchFilters,
   search,
   renamePlaylist,
   removeFromPlaylist,
@@ -1184,6 +1209,7 @@ export {
   remoteResume,
   remotePlay,
   remotePause,
+  remoteEnqueue,
   remoteDevices,
   recent,
   playlists,

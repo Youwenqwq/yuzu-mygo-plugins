@@ -15,6 +15,7 @@
   "Used when Sign-in method is Manual Session Token.": "当登录方式为手动 Session Token 时填写。",
   "Search provider": "搜索音源",
   "Which Yuzu provider to search.": "指定在 Yuzu 中搜索的音源。",
+  "All": "全部",
   "All enabled providers": "全部已启用音源",
   "NetEase Cloud Music (ncm)": "网易云音乐 (ncm)",
   "QQ Music (qq)": "QQ 音乐 (qq)",

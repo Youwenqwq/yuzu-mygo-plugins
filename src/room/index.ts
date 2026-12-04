@@ -26,6 +26,7 @@ import {
   removeFromPlaylist,
   renamePlaylist,
   search,
+  searchFilters,
   stationNext,
   stations,
 } from "../shared/catalog";
@@ -56,6 +57,7 @@ export {
   removeFromPlaylist,
   renamePlaylist,
   search,
+  searchFilters,
   signIn,
   signOut,
   stationNext,
@@ -379,5 +381,14 @@ export async function remoteVolume({ percent }: { percent: number }): Promise<vo
   await apiRequest(`/api/v1/rooms/${encodeURIComponent(roomId)}/output`, {
     method: "PATCH",
     body: { volume: clamped },
+  });
+}
+
+export async function remoteEnqueue({ ids }: { ids: string[] }): Promise<void> {
+  if (!ids || ids.length === 0) return;
+  const roomId = await resolveActiveRoomId();
+  await apiRequest(`/api/v1/rooms/${encodeURIComponent(roomId)}/queue`, {
+    method: "POST",
+    body: ids.length === 1 ? { track_ref: ids[0] } : { track_refs: ids.slice(0, 100) },
   });
 }

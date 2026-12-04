@@ -291,14 +291,30 @@ export async function browse({ page }: { page: string }): Promise<Browse> {
   throw fail("unavailable", `Unknown page: ${page}`);
 }
 
+export async function searchFilters(): Promise<Array<{ id: string; label: string }>> {
+  const providers = await getEnabledProviders().catch(() => []);
+  if (providers.length < 2) return [];
+  const ids = providers.map((p) => p.id);
+  ids.sort((a, b) => {
+    const diff = providerOrder(a) - providerOrder(b);
+    return diff !== 0 ? diff : a.localeCompare(b);
+  });
+  return [
+    { id: "", label: host.t("All") },
+    ...ids.map((id) => ({ id, label: PROVIDER_LABELS[id] || id.toUpperCase() })),
+  ];
+}
+
 export async function search({
   query,
   kind,
   offset = 0,
+  filter = "",
 }: {
   query: string;
   kind: "tracks" | "albums" | "artists" | "playlists" | "shows";
   offset?: number;
+  filter?: string;
 }): Promise<{
   tracks?: Track[];
   albums?: Album[];
@@ -313,7 +329,7 @@ export async function search({
   const parsed = parseSearchQuery(query, enabled.map((p) => p.id));
   const cleanQuery = parsed.query;
   const limit = 25;
-  const providers = await resolveSearchProviders(parsed.forcedProvider);
+  const providers = await resolveSearchProviders(parsed.forcedProvider || filter || undefined);
 
   if (kind === "tracks") {
     const results = await Promise.allSettled(
