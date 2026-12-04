@@ -1,13 +1,19 @@
 import {
+  absUrl,
   account,
   apiRequest,
   fail,
   handleAuthSettingChange,
-  serverBaseUrl,
   signIn,
-  signOut,
-  toTrack,
-} from "../shared/client";
+  signOut as baseSignOut,
+} from "./shared/client";
+import {
+  buildRemoteState,
+  ensureRoomSync,
+  getWsRemoteState,
+  setKnownVolume,
+  stopRoomSync,
+} from "./shared/ws";
 import {
   addToPlaylist,
   album,
@@ -29,14 +35,13 @@ import {
   searchFilters,
   stationNext,
   stations,
-} from "../shared/catalog";
+} from "./shared/catalog";
 import type {
   Device,
   RemoteState,
-  SpawnedProcess,
   YuzuRoomInfo,
   YuzuRoomSnapshot,
-} from "../shared/types";
+} from "./shared/types";
 
 export {
   account,
@@ -59,104 +64,65 @@ export {
   search,
   searchFilters,
   signIn,
-  signOut,
   stationNext,
   stations,
 };
 
+export async function signOut(): Promise<void> {
+  stopRoomSync();
+  await baseSignOut();
+}
+
 const STORAGE_ACTIVE_ROOM = "activeRoomId";
 const READY_GATE_WINDOW_MS = 15_000;
 
-let agentProc: SpawnedProcess | null = null;
-let agentSignature = "";
 let lastPlayedTrackId = "";
 let lastPlayAt = 0;
 
-function stopLocalAgent(): void {
-  if (!agentProc) return;
-  try {
-    agentProc.kill();
-  } catch {
-    // Ignore kill failures on already-exited process.
-  }
-  agentProc = null;
-  agentSignature = "";
-}
-
-function syncLocalAgent(): void {
-  const enabled = host.setting("localAgent") === "true";
-  if (!enabled) {
-    stopLocalAgent();
-    return;
-  }
-
-  const key = (host.setting("playerKey") || "").trim();
-  if (!key) {
-    stopLocalAgent();
-    return;
-  }
-
-  const server = serverBaseUrl();
-  const bin = (host.setting("agentBinary") || "").trim() || "yuzu-agent";
-  const socket = `${host.dataDir}/yuzu-agent.sock`;
-  const sig = `${bin}|${server}|${key}`;
-  if (agentProc && agentSignature === sig) {
-    return;
-  }
-
-  stopLocalAgent();
-  try {
-    const proc = host.spawn(bin, [
-      "-server",
-      server,
-      "-key",
-      key,
-      "-socket",
-      socket,
-    ]);
-    agentProc = proc;
-    agentSignature = sig;
-    proc
-      .wait()
-      .then(() => {
-        if (agentProc === proc) {
-          agentProc = null;
-          agentSignature = "";
-        }
-      })
-      .catch(() => {
-        if (agentProc === proc) {
-          agentProc = null;
-          agentSignature = "";
-        }
-      });
-  } catch (err) {
-    console.warn("yuzu-room: failed to spawn yuzu-agent:", String(err));
-  }
-}
-
-export function setSetting({ key }: { key: string; value: string }): void {
+export function setSetting({ key, value }: { key: string; value: string }): void {
   handleAuthSettingChange(key);
-  if (key === "roomId") {
-    const configured = (host.setting("roomId") || "").trim();
-    if (configured) {
-      host.storage.set(STORAGE_ACTIVE_ROOM, configured);
-    }
-  }
-  if (["localAgent", "agentBinary", "playerKey", "server"].includes(key)) {
-    syncLocalAgent();
+  if (key === "server" || (key === "playbackMode" && value !== "remote")) {
+    stopRoomSync();
   }
 }
 
+// Local stream playback (used in "This Computer" mode and "Play Audio Here").
+export async function stream({
+  id,
+}: {
+  id: string;
+  quality?: string;
+}): Promise<{
+  url: string;
+  type: string;
+  size?: number;
+  bitRate?: number;
+}> {
+  const res = await apiRequest<{
+    stream_url?: string;
+    format?: string;
+    size_bytes?: number;
+    bitrate_kbps?: number;
+  }>("/api/v1/stream-tickets", {
+    method: "POST",
+    body: { track_ref: id },
+  });
+  const url = absUrl(res.stream_url);
+  if (!url) {
+    throw fail("unavailable", host.t("Failed to obtain stream URL from Yuzu server."));
+  }
+  return {
+    url,
+    type: res.format || "mp3",
+    size: res.size_bytes || undefined,
+    bitRate: res.bitrate_kbps || undefined,
+  };
+}
+
+// Remote room control.
 async function resolveActiveRoomId(): Promise<string> {
   const stored = (host.storage.get<string>(STORAGE_ACTIVE_ROOM) || "").trim();
   if (stored) return stored;
-
-  const configured = (host.setting("roomId") || "").trim();
-  if (configured) {
-    host.storage.set(STORAGE_ACTIVE_ROOM, configured);
-    return configured;
-  }
 
   const res = await apiRequest<{ rooms?: YuzuRoomInfo[] }>("/api/v1/rooms");
   const first = res.rooms?.[0];
@@ -169,9 +135,7 @@ async function resolveActiveRoomId(): Promise<string> {
 
 export async function remoteDevices(): Promise<Device[]> {
   const res = await apiRequest<{ rooms?: YuzuRoomInfo[] }>("/api/v1/rooms");
-  const active =
-    (host.storage.get<string>(STORAGE_ACTIVE_ROOM) || "").trim() ||
-    (host.setting("roomId") || "").trim();
+  const active = (host.storage.get<string>(STORAGE_ACTIVE_ROOM) || "").trim();
   return (res.rooms || []).map((rm, idx) => ({
     id: rm.id,
     name: rm.name && rm.name !== rm.id ? `${rm.name} (${rm.id})` : rm.id,
@@ -182,17 +146,40 @@ export async function remoteDevices(): Promise<Device[]> {
 export async function remoteUse({ deviceId }: { deviceId: string }): Promise<void> {
   if (!deviceId) return;
   host.storage.set(STORAGE_ACTIVE_ROOM, deviceId);
-  syncLocalAgent();
+  if ((host.setting("playbackMode") || "").trim() === "remote") {
+    ensureRoomSync(deviceId);
+  }
 }
 
 export async function remoteState(): Promise<RemoteState | null> {
-  syncLocalAgent();
   const roomId = await resolveActiveRoomId();
+  ensureRoomSync(roomId);
+
+  const wsState = getWsRemoteState(roomId);
+  if (wsState !== undefined) {
+    if (wsState === null && lastPlayedTrackId && Date.now() - lastPlayAt < READY_GATE_WINDOW_MS) {
+      // Negative position tells MyGo Music the room is still in Yuzu's ready-gate
+      // prebuffer window so local follow-audio stays paused at 0 instead of looping 0..1s.
+      return {
+        playing: true,
+        trackId: lastPlayedTrackId,
+        position: -500,
+        duration: 0,
+        volume: 100,
+        device: roomId,
+      };
+    }
+    if (wsState?.trackId) {
+      lastPlayedTrackId = wsState.trackId;
+    }
+    return wsState;
+  }
+
+  // Fallback to HTTP state while WebSocket is connecting or reconnecting.
   const snap = await apiRequest<YuzuRoomSnapshot>(
     `/api/v1/rooms/${encodeURIComponent(roomId)}/state`,
   );
 
-  const cur = snap.playback?.current;
   let volume = 100;
   try {
     const out = await apiRequest<{ output?: { volume?: number | null } }>(
@@ -200,20 +187,19 @@ export async function remoteState(): Promise<RemoteState | null> {
     );
     if (typeof out.output?.volume === "number") {
       volume = out.output.volume;
+      setKnownVolume(volume);
     }
   } catch {
     // Non-controller roles may not have room output access; fall back to 100.
   }
 
-  if (!cur) {
-    // While Yuzu's ready gate is buffering a cold track (up to 15s), playback.current
-    // is still null. Keep reporting it as playing so MyGo Music's 4-poll remoteGrace
-    // does not prematurely mark the track as ended.
+  const state = buildRemoteState(roomId, snap.playback, snap.queue || [], volume);
+  if (!state) {
     if (lastPlayedTrackId && Date.now() - lastPlayAt < READY_GATE_WINDOW_MS) {
       return {
         playing: true,
         trackId: lastPlayedTrackId,
-        position: 0,
+        position: -500,
         duration: 0,
         volume,
         device: roomId,
@@ -222,25 +208,10 @@ export async function remoteState(): Promise<RemoteState | null> {
     return null;
   }
 
-  lastPlayedTrackId = cur.track_ref;
-  const rate = snap.playback.rate || 1;
-  let pos = snap.playback.position_ms || 0;
-  if (snap.playback.playing && snap.playback.updated_at) {
-    pos += Math.round((Date.now() - snap.playback.updated_at) * rate);
+  if (state.trackId) {
+    lastPlayedTrackId = state.trackId;
   }
-  if (pos < 0) pos = 0;
-  const duration = cur.duration_ms || 0;
-  if (duration > 0 && pos > duration) pos = duration;
-
-  return {
-    playing: Boolean(snap.playback.playing),
-    trackId: cur.track_ref,
-    track: toTrack(cur),
-    position: pos,
-    duration,
-    volume,
-    device: roomId,
-  };
+  return state;
 }
 
 export async function remotePlay({
@@ -253,12 +224,9 @@ export async function remotePlay({
   position?: number;
 }): Promise<void> {
   if (!ids || ids.length === 0) return;
-  syncLocalAgent();
   const roomId = await resolveActiveRoomId();
-  const action = (host.setting("playAction") || "").trim() || "enqueue";
+  const action = (host.setting("playAction") || "").trim() || "playNext";
   const selected = ids[start] || ids[0];
-  lastPlayedTrackId = selected;
-  lastPlayAt = Date.now();
 
   if (action === "replace") {
     const ordered = ids.slice(start, start + 100);
@@ -267,13 +235,14 @@ export async function remotePlay({
         method: "DELETE",
       });
     } catch (err: unknown) {
-      // Clearing an already-empty queue returns 409 conflict; safe to ignore.
       if ((err as { status?: number })?.status !== 409) throw err;
     }
     await apiRequest(`/api/v1/rooms/${encodeURIComponent(roomId)}/queue`, {
       method: "POST",
       body: { track_refs: ordered },
     });
+    lastPlayedTrackId = selected;
+    lastPlayAt = Date.now();
     try {
       await apiRequest(`/api/v1/rooms/${encodeURIComponent(roomId)}/playback/skip`, {
         method: "POST",
@@ -289,6 +258,8 @@ export async function remotePlay({
         body: { track_ref: selected },
       },
     );
+    lastPlayedTrackId = selected;
+    lastPlayAt = Date.now();
     const entryId = res.entry_ids?.[0];
     if (entryId) {
       try {
@@ -308,11 +279,12 @@ export async function remotePlay({
       }
     }
   } else {
-    // Default "enqueue": append the clicked track to the shared room queue.
     await apiRequest(`/api/v1/rooms/${encodeURIComponent(roomId)}/queue`, {
       method: "POST",
       body: { track_ref: selected },
     });
+    lastPlayedTrackId = selected;
+    lastPlayAt = Date.now();
   }
 
   if (position > 0) {
@@ -334,7 +306,6 @@ export async function remotePause(): Promise<void> {
       method: "POST",
     });
   } catch (err: unknown) {
-    // Pausing an idle room returns 409 ("nothing is playing"); treat as idempotent.
     if ((err as { status?: number })?.status !== 409) throw err;
   }
 }
@@ -347,7 +318,6 @@ export async function remoteResume(): Promise<void> {
     });
   } catch (err: unknown) {
     if ((err as { status?: number })?.status === 409) {
-      // Room is either still inside Yuzu's ready-gate buffering window or idle.
       if (Date.now() - lastPlayAt < READY_GATE_WINDOW_MS) {
         return;
       }

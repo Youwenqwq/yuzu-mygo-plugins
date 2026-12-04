@@ -46,17 +46,25 @@ export function absUrl(pathOrUrl?: string): string | undefined {
   return `${base}/${pathOrUrl}`;
 }
 
-export function trackCoverUrl(trackRef: string, explicitCover?: string): string | undefined {
-  if (explicitCover) return absUrl(explicitCover);
-  if (!trackRef) return undefined;
-  return absUrl(`/api/v1/cover/${encodeURIComponent(trackRef)}`);
+function optimizeCoverUrl(url?: string): string | undefined {
+  if (!url) return undefined;
+  // MyGo Music fills {size} with 40 in track rows and 600 in Now Playing,
+  // avoiding downloading multi-megabyte full-res NetEase covers for tiny rows.
+  if (
+    /^https?:\/\/[^/]*\.music\.126\.net\//i.test(url) &&
+    !url.includes("param=") &&
+    !url.includes("{size}")
+  ) {
+    const sep = url.includes("?") ? "&" : "?";
+    return `${url}${sep}param={size}y{size}`;
+  }
+  return url;
 }
 
-export function getAuthMode(): "guest" | "token" | "oidc" {
-  const raw = (host.setting("authMode") || "").trim().toLowerCase();
-  if (raw === "token") return "token";
-  if (raw === "oidc") return "oidc";
-  return "guest";
+export function trackCoverUrl(trackRef: string, explicitCover?: string): string | undefined {
+  if (explicitCover) return optimizeCoverUrl(absUrl(explicitCover));
+  if (!trackRef) return undefined;
+  return absUrl(`/api/v1/cover/${encodeURIComponent(trackRef)}`);
 }
 
 export function clearSession(): void {
@@ -75,6 +83,10 @@ export function storedIdentity(): YuzuIdentity | null {
 function saveSession(token: string, identity: YuzuIdentity): void {
   host.storage.set(STORAGE_TOKEN, token);
   host.storage.set(STORAGE_IDENTITY, identity);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 interface YuzuErrorBody {
@@ -108,12 +120,11 @@ async function parseJsonSafe<T>(res: Response): Promise<T | null> {
 
 export async function loginGuest(): Promise<{ token: string; identity: YuzuIdentity }> {
   const base = serverBaseUrl();
-  const name = (host.setting("name") || "").trim() || "mygo-music";
   const password = host.setting("password") || "";
   const res = await fetch(`${base}/api/v1/auth/guest`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ name, password }),
+    body: JSON.stringify({ name: "mygo-music", password }),
   });
   const data = await parseJsonSafe<{
     session_token?: string;
@@ -127,97 +138,156 @@ export async function loginGuest(): Promise<{ token: string; identity: YuzuIdent
   return { token: data.session_token, identity: data.identity };
 }
 
-async function fetchIdentityForToken(base: string, token: string): Promise<YuzuIdentity> {
-  const headers = { authorization: `Bearer ${token}` };
+async function loginOIDCDeviceFlow(
+  base: string,
+  issuerRaw: string,
+  clientId: string,
+): Promise<{ token: string; identity: YuzuIdentity }> {
+  const issuer = issuerRaw.replace(/\/+$/, "");
+  let deviceEndpoint = `${issuer}/oauth/v2/device_authorization`;
+  let tokenEndpoint = `${issuer}/oauth/v2/token`;
 
-  // 1. Prefer GET /api/v1/auth/session when supported by the server.
-  const sessionRes = await fetch(`${base}/api/v1/auth/session`, { headers });
-  if (sessionRes.status === 401) {
-    throw fail("signIn", host.t("Session token is invalid or expired."));
-  }
-  if (sessionRes.ok) {
-    const data = await parseJsonSafe<{ identity?: YuzuIdentity }>(sessionRes);
-    if (data?.identity?.id) {
-      return data.identity;
-    }
-  }
-
-  // 2. Fallback for older servers without GET /api/v1/auth/session:
-  //    verify token via /api/v1/rooms, then infer principal via history + principals.
-  const roomsRes = await fetch(`${base}/api/v1/rooms`, { headers });
-  if (roomsRes.status === 401) {
-    throw fail("signIn", host.t("Session token is invalid or expired."));
-  }
-  if (!roomsRes.ok) {
-    const err = await parseJsonSafe<YuzuErrorBody>(roomsRes);
-    const info = extractErrorInfo(err);
-    throw new Error(info.message || `Token verification failed (${roomsRes.status})`);
-  }
-
+  // Discover standard OIDC endpoints when available (falls back to Zitadel defaults).
   try {
-    const histRes = await fetch(`${base}/api/v1/history?requester=me&limit=1`, { headers });
-    if (histRes.ok) {
-      const hist = await parseJsonSafe<{ history?: Array<{ requested_by?: string }> }>(histRes);
-      const principalId = hist?.history?.[0]?.requested_by;
-      if (principalId) {
-        const pRes = await fetch(
-          `${base}/api/v1/principals?q=${encodeURIComponent(principalId)}&limit=10`,
-          { headers },
-        );
-        if (pRes.ok) {
-          const pData = await parseJsonSafe<{ principals?: YuzuIdentity[] }>(pRes);
-          const matched = (pData?.principals || []).find((p) => p.id === principalId);
-          if (matched) return matched;
-        }
-        return {
-          id: principalId,
-          name: (host.setting("name") || "").trim() || principalId,
-          kind: "token",
-        };
+    const discRes = await fetch(`${issuer}/.well-known/openid-configuration`);
+    if (discRes.ok) {
+      const disc = await parseJsonSafe<{
+        device_authorization_endpoint?: string;
+        token_endpoint?: string;
+      }>(discRes);
+      if (disc?.device_authorization_endpoint) {
+        deviceEndpoint = disc.device_authorization_endpoint;
+      }
+      if (disc?.token_endpoint) {
+        tokenEndpoint = disc.token_endpoint;
       }
     }
   } catch {
-    // Best-effort profile lookup.
+    // Use default endpoints.
   }
 
-  return {
-    id: "token-user",
-    name: (host.setting("name") || "").trim() || "Yuzu Token",
-    kind: "token",
-  };
-}
-
-export async function loginWithManualToken(): Promise<{ token: string; identity: YuzuIdentity }> {
-  const base = serverBaseUrl();
-  const token = (host.setting("token") || "").trim();
-  if (!token) {
-    throw fail("setup", host.t("Enter a session token in plugin settings."));
+  const authBody = new URLSearchParams({
+    client_id: clientId,
+    scope: "openid profile",
+  }).toString();
+  const devRes = await fetch(deviceEndpoint, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: authBody,
+  });
+  const dev = await parseJsonSafe<{
+    device_code?: string;
+    user_code?: string;
+    verification_uri?: string;
+    verification_uri_complete?: string;
+    expires_in?: number;
+    interval?: number;
+    error_description?: string;
+    error?: string;
+  }>(devRes);
+  if (!devRes.ok || !dev?.device_code) {
+    throw new Error(
+      dev?.error_description || dev?.error || `OIDC device authorization failed (${devRes.status})`,
+    );
   }
-  const identity = await fetchIdentityForToken(base, token);
-  saveSession(token, identity);
-  return { token, identity };
+
+  const verifyUrl = dev.verification_uri_complete || dev.verification_uri || "";
+  const userCode = dev.user_code || "";
+  host.signInPrompt({
+    qr: verifyUrl || undefined,
+    text: userCode
+      ? `${host.t("Confirm sign-in in your browser or scan the QR code.")}\n${host.t("Code")}: ${userCode}`
+      : host.t("Confirm sign-in in your browser or scan the QR code."),
+  });
+  if (verifyUrl) {
+    try {
+      host.openURL(verifyUrl);
+    } catch {
+      // Ignore if browser cannot be launched.
+    }
+  }
+
+  let intervalMs = Math.max(2, dev.interval || 5) * 1000;
+  const deadline = Date.now() + Math.max(60, dev.expires_in || 300) * 1000;
+  const pollBody = new URLSearchParams({
+    grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+    device_code: dev.device_code,
+    client_id: clientId,
+  }).toString();
+
+  let idToken = "";
+  let accessToken = "";
+  while (Date.now() < deadline) {
+    await sleep(intervalMs);
+    const tokRes = await fetch(tokenEndpoint, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: pollBody,
+    });
+    const tok = await parseJsonSafe<{
+      id_token?: string;
+      access_token?: string;
+      error?: string;
+      error_description?: string;
+    }>(tokRes);
+    if (tokRes.ok && tok?.id_token) {
+      idToken = tok.id_token;
+      accessToken = tok.access_token || "";
+      break;
+    }
+    if (tok?.error === "authorization_pending") {
+      continue;
+    }
+    if (tok?.error === "slow_down") {
+      intervalMs += 5000;
+      continue;
+    }
+    if (tok?.error === "expired_token") {
+      throw new Error(host.t("Sign-in code expired. Please try again."));
+    }
+    if (tok?.error === "access_denied") {
+      throw new Error(host.t("Sign-in was cancelled."));
+    }
+    throw new Error(
+      tok?.error_description || tok?.error || `OIDC token exchange failed (${tokRes.status})`,
+    );
+  }
+
+  if (!idToken) {
+    throw new Error(host.t("Sign-in timed out. Please try again."));
+  }
+
+  const yuzuRes = await fetch(`${base}/api/v1/auth/oidc`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ id_token: idToken, access_token: accessToken }),
+  });
+  const yuzu = await parseJsonSafe<{
+    session_token?: string;
+    identity?: YuzuIdentity;
+  } & YuzuErrorBody>(yuzuRes);
+  if (!yuzuRes.ok || !yuzu?.session_token || !yuzu?.identity) {
+    const info = extractErrorInfo(yuzu);
+    throw new Error(info.message || `Yuzu OIDC sign-in failed (${yuzuRes.status})`);
+  }
+  saveSession(yuzu.session_token, yuzu.identity);
+  return { token: yuzu.session_token, identity: yuzu.identity };
 }
 
 export async function ensureToken(): Promise<string> {
-  const mode = getAuthMode();
-  if (mode === "token") {
-    const configured = (host.setting("token") || "").trim();
-    if (!configured) {
-      throw fail("setup", host.t("Enter a session token in plugin settings."));
-    }
-    if (storedToken() !== configured) {
-      const { token } = await loginWithManualToken();
-      return token;
-    }
-    return configured;
-  }
-
   const existing = storedToken();
   if (existing) return existing;
 
-  if (mode === "guest") {
-    const { token } = await loginGuest();
-    return token;
+  // If the server does not enable OIDC, transparently sign in as Guest.
+  const base = serverBaseUrl();
+  try {
+    const oidcRes = await fetch(`${base}/api/v1/auth/oidc/config`);
+    if (oidcRes.status === 404) {
+      const { token } = await loginGuest();
+      return token;
+    }
+  } catch {
+    // Fall through to signIn prompt.
   }
 
   throw fail("signIn", host.t("Please sign in to Yuzu Jukebox."));
@@ -259,10 +329,17 @@ export async function apiRequest<T = unknown>(
 
   const res = await fetch(url, { method, headers, body: bodyStr });
 
-  if (res.status === 401 && opts.retryAuth !== false && getAuthMode() === "guest") {
+  if (res.status === 401 && opts.retryAuth !== false && storedIdentity()?.kind !== "oidc") {
     clearSession();
-    await loginGuest();
-    return apiRequest<T>(path, { ...opts, retryAuth: false });
+    try {
+      const oidcRes = await fetch(`${base}/api/v1/auth/oidc/config`);
+      if (oidcRes.status === 404) {
+        await loginGuest();
+        return apiRequest<T>(path, { ...opts, retryAuth: false });
+      }
+    } catch {
+      // Fall through to signIn error.
+    }
   }
 
   const data = await parseJsonSafe<T & YuzuErrorBody>(res);
@@ -286,33 +363,14 @@ export async function apiRequest<T = unknown>(
 }
 
 export async function signIn(): Promise<Account> {
-  const mode = getAuthMode();
-  if (mode === "token") {
-    const { identity } = await loginWithManualToken();
-    return toAccount(identity);
-  }
-  if (mode === "oidc") {
-    const base = serverBaseUrl();
-    const res = await fetch(`${base}/api/v1/auth/oidc/config`);
-    if (res.status === 404) {
-      throw new Error(host.t("OIDC is not enabled on this Yuzu server. Switch to Guest or Token mode."));
+  const base = serverBaseUrl();
+  const oidcRes = await fetch(`${base}/api/v1/auth/oidc/config`);
+  if (oidcRes.ok) {
+    const cfg = await parseJsonSafe<{ issuer?: string; client_id?: string }>(oidcRes);
+    if (cfg?.issuer && cfg?.client_id) {
+      const { identity } = await loginOIDCDeviceFlow(base, cfg.issuer, cfg.client_id);
+      return toAccount(identity);
     }
-    const cfg = await parseJsonSafe<{ issuer?: string; client_id?: string }>(res);
-    const webUrl = `${base}/`;
-    host.signInPrompt({
-      text: host.t(
-        "OIDC is enabled on this server. Sign in via the Yuzu WebUI in your browser, copy your session token, and switch Auth Mode to Token.",
-      ) + (cfg?.issuer ? `\nIssuer: ${cfg.issuer}` : ""),
-    });
-    try {
-      host.openURL(webUrl);
-    } catch {
-      // Ignore if browser cannot be opened in headless tests.
-    }
-    throw fail(
-      "setup",
-      host.t("OIDC browser sign-in is reserved for a future update; please paste your session token in Token mode for now."),
-    );
   }
   const { identity } = await loginGuest();
   return toAccount(identity);
@@ -336,17 +394,6 @@ export async function signOut(): Promise<void> {
 
 export async function account(): Promise<Account | null> {
   const id = storedIdentity();
-  if (id && id.id !== "token-user") {
-    return toAccount(id);
-  }
-  if (getAuthMode() === "token" && (host.setting("token") || "").trim()) {
-    try {
-      const { identity } = await loginWithManualToken();
-      return toAccount(identity);
-    } catch {
-      return id ? toAccount(id) : null;
-    }
-  }
   return id ? toAccount(id) : null;
 }
 
@@ -359,7 +406,7 @@ export function toAccount(identity: YuzuIdentity): Account {
 }
 
 export function handleAuthSettingChange(key: string): void {
-  if (["server", "authMode", "name", "password", "token"].includes(key)) {
+  if (["server", "password"].includes(key)) {
     clearSession();
   }
 }

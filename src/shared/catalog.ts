@@ -546,16 +546,41 @@ export async function playlists(): Promise<Playlist[]> {
   return (res.playlists || []).map((p) => toPlaylist(p, me));
 }
 
+async function fetchAllPlaylistDetail(id: string): Promise<{
+  playlist: YuzuPlaylist;
+  items: YuzuPlaylistItem[];
+}> {
+  const limit = 200;
+  let offset = 0;
+  let meta: YuzuPlaylist | null = null;
+  const items: YuzuPlaylistItem[] = [];
+
+  for (let page = 0; page < 25; page++) {
+    const res = await apiRequest<{ playlist: YuzuPlaylist; items?: YuzuPlaylistItem[] }>(
+      `/api/v1/playlists/${encodeURIComponent(id)}`,
+      { query: { offset, limit } },
+    );
+    if (!meta) meta = res.playlist;
+    const batch = res.items || [];
+    items.push(...batch);
+    if (batch.length < limit) break;
+    offset += batch.length;
+  }
+
+  return {
+    playlist: meta || { id, name: id },
+    items,
+  };
+}
+
 export async function playlist({ id }: { id: string }): Promise<Playlist> {
   if (id.startsWith("ext:")) {
     throw fail("unsupported", host.t("External search playlists must be imported in Yuzu first."));
   }
-  const res = await apiRequest<{ playlist: YuzuPlaylist; items?: YuzuPlaylistItem[] }>(
-    `/api/v1/playlists/${encodeURIComponent(id)}`,
-  );
+  const { playlist: pl, items } = await fetchAllPlaylistDetail(id);
   const me = storedIdentity()?.id;
-  const base = toPlaylist(res.playlist, me);
-  const tracks = (res.items || []).map(toTrack);
+  const base = toPlaylist(pl, me);
+  const tracks = items.map(toTrack);
   return {
     ...base,
     trackCount: tracks.length,
@@ -604,10 +629,7 @@ export async function removeFromPlaylist({
   id: string;
   trackIds: string[];
 }): Promise<void> {
-  const detail = await apiRequest<{ items?: YuzuPlaylistItem[] }>(
-    `/api/v1/playlists/${encodeURIComponent(id)}`,
-  );
-  const items = detail.items || [];
+  const { items } = await fetchAllPlaylistDetail(id);
   const toDelete = new Set(trackIds);
   // Delete in descending ord so earlier indices do not shift remaining ords.
   const ords = items
@@ -630,10 +652,7 @@ export async function movePlaylistTrack({
   from: number;
   to: number;
 }): Promise<void> {
-  const detail = await apiRequest<{ items?: YuzuPlaylistItem[] }>(
-    `/api/v1/playlists/${encodeURIComponent(id)}`,
-  );
-  const items = detail.items || [];
+  const { items } = await fetchAllPlaylistDetail(id);
   const src = items[from];
   const dst = items[to];
   if (!src || !dst) return;

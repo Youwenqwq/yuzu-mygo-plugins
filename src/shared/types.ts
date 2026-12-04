@@ -16,6 +16,12 @@ export interface SpawnedProcess {
   errorOutput(): string;
 }
 
+export interface HostWebSocket {
+  send(text: string): Promise<void>;
+  recv(): Promise<string | null>;
+  close(): void;
+}
+
 export interface HostAPI {
   platform: string;
   arch: string;
@@ -34,6 +40,8 @@ export interface HostAPI {
     page?: string;
   }): Promise<Record<string, string>>;
   spawn(command: string, args: string[]): SpawnedProcess;
+  ws?: (url: string, headers?: Record<string, string>) => Promise<HostWebSocket>;
+  emitRemoteState?: (state: RemoteState | null) => void;
 }
 
 declare global {
@@ -134,6 +142,7 @@ export interface RemoteState {
   playing: boolean;
   trackId?: string;
   track?: Track;
+  queue?: Track[];
   position: number;
   duration: number;
   volume: number;
