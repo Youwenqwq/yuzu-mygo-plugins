@@ -1000,6 +1000,7 @@ async function remoteState() {
   return {
     playing: Boolean(snap.playback.playing),
     trackId: cur.track_ref,
+    track: toTrack(cur),
     position: pos,
     duration,
     volume,

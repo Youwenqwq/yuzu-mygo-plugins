@@ -6,6 +6,7 @@ import {
   serverBaseUrl,
   signIn,
   signOut,
+  toTrack,
 } from "../shared/client";
 import {
   addToPlaylist,
@@ -232,6 +233,7 @@ export async function remoteState(): Promise<RemoteState | null> {
   return {
     playing: Boolean(snap.playback.playing),
     trackId: cur.track_ref,
+    track: toTrack(cur),
     position: pos,
     duration,
     volume,

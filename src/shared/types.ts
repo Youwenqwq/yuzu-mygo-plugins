@@ -133,6 +133,7 @@ export interface Device {
 export interface RemoteState {
   playing: boolean;
   trackId?: string;
+  track?: Track;
   position: number;
   duration: number;
   volume: number;
