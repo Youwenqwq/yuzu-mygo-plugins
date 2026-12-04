@@ -62,9 +62,12 @@ export {
 };
 
 const STORAGE_ACTIVE_ROOM = "activeRoomId";
+const READY_GATE_WINDOW_MS = 15_000;
 
 let agentProc: SpawnedProcess | null = null;
 let agentSignature = "";
+let lastPlayedTrackId = "";
+let lastPlayAt = 0;
 
 function stopLocalAgent(): void {
   if (!agentProc) return;
@@ -187,17 +190,6 @@ export async function remoteState(): Promise<RemoteState | null> {
   );
 
   const cur = snap.playback?.current;
-  if (!cur) return null;
-
-  const rate = snap.playback.rate || 1;
-  let pos = snap.playback.position_ms || 0;
-  if (snap.playback.playing && snap.playback.updated_at) {
-    pos += Math.round((Date.now() - snap.playback.updated_at) * rate);
-  }
-  if (pos < 0) pos = 0;
-  const duration = cur.duration_ms || 0;
-  if (duration > 0 && pos > duration) pos = duration;
-
   let volume = 100;
   try {
     const out = await apiRequest<{ output?: { volume?: number | null } }>(
@@ -209,6 +201,33 @@ export async function remoteState(): Promise<RemoteState | null> {
   } catch {
     // Non-controller roles may not have room output access; fall back to 100.
   }
+
+  if (!cur) {
+    // While Yuzu's ready gate is buffering a cold track (up to 15s), playback.current
+    // is still null. Keep reporting it as playing so MyGo Music's 4-poll remoteGrace
+    // does not prematurely mark the track as ended.
+    if (lastPlayedTrackId && Date.now() - lastPlayAt < READY_GATE_WINDOW_MS) {
+      return {
+        playing: true,
+        trackId: lastPlayedTrackId,
+        position: 0,
+        duration: 0,
+        volume,
+        device: roomId,
+      };
+    }
+    return null;
+  }
+
+  lastPlayedTrackId = cur.track_ref;
+  const rate = snap.playback.rate || 1;
+  let pos = snap.playback.position_ms || 0;
+  if (snap.playback.playing && snap.playback.updated_at) {
+    pos += Math.round((Date.now() - snap.playback.updated_at) * rate);
+  }
+  if (pos < 0) pos = 0;
+  const duration = cur.duration_ms || 0;
+  if (duration > 0 && pos > duration) pos = duration;
 
   return {
     playing: Boolean(snap.playback.playing),
@@ -234,6 +253,8 @@ export async function remotePlay({
   const roomId = await resolveActiveRoomId();
   const action = (host.setting("playAction") || "").trim() || "enqueue";
   const selected = ids[start] || ids[0];
+  lastPlayedTrackId = selected;
+  lastPlayAt = Date.now();
 
   if (action === "replace") {
     const ordered = ids.slice(start, start + 100);
@@ -316,17 +337,38 @@ export async function remotePause(): Promise<void> {
 
 export async function remoteResume(): Promise<void> {
   const roomId = await resolveActiveRoomId();
-  await apiRequest(`/api/v1/rooms/${encodeURIComponent(roomId)}/playback/resume`, {
-    method: "POST",
-  });
+  try {
+    await apiRequest(`/api/v1/rooms/${encodeURIComponent(roomId)}/playback/resume`, {
+      method: "POST",
+    });
+  } catch (err: unknown) {
+    if ((err as { status?: number })?.status === 409) {
+      // Room is either still inside Yuzu's ready-gate buffering window or idle.
+      if (Date.now() - lastPlayAt < READY_GATE_WINDOW_MS) {
+        return;
+      }
+      if (lastPlayedTrackId) {
+        await remotePlay({ ids: [lastPlayedTrackId], start: 0, position: 0 });
+        return;
+      }
+    }
+    throw err;
+  }
 }
 
 export async function remoteSeek({ position }: { position: number }): Promise<void> {
   const roomId = await resolveActiveRoomId();
-  await apiRequest(`/api/v1/rooms/${encodeURIComponent(roomId)}/playback/seek`, {
-    method: "POST",
-    body: { position_ms: Math.max(0, Math.round(position)) },
-  });
+  try {
+    await apiRequest(`/api/v1/rooms/${encodeURIComponent(roomId)}/playback/seek`, {
+      method: "POST",
+      body: { position_ms: Math.max(0, Math.round(position)) },
+    });
+  } catch (err: unknown) {
+    if ((err as { status?: number })?.status === 409 && Date.now() - lastPlayAt < READY_GATE_WINDOW_MS) {
+      return;
+    }
+    throw err;
+  }
 }
 
 export async function remoteVolume({ percent }: { percent: number }): Promise<void> {

@@ -21,6 +21,9 @@ Clone this repository, then in MyGo Music open **Plugins → + → Install from 
   - **Guest / Admin password**: Signs in via `/api/v1/auth/guest` and refreshes automatically.
   - **Manual Session Token**: Use an existing session token (e.g. from OIDC or `yuzu-cli`).
   - **OIDC**: Reserved entry point.
+- **Search source filtering**:
+  - Prefix your query with a provider ID to filter on the fly: `ncm:周杰伦`, `qq:周杰伦`, `bili:曼波`, `local:demo`.
+  - Without a prefix, results are interleaved across enabled providers (music providers prioritized) and tagged with `[NCM]` / `[QQ]` / `[Bili]` / `[Local]`.
 - **Local synchronized playback (`yuzu-room`)**: Enable the toggle, set your `Player key` (`yzp_...`), place `yuzu-agent` on `PATH` (or `plugins/yuzu-room/bin/yuzu-agent`), and grant the plugin process permission in MyGo Music.
 
 ## Build

@@ -48,19 +48,102 @@ async function getEnabledProviders(): Promise<ProviderEntry[]> {
   return cachedProviders;
 }
 
-async function resolveSearchProviders(): Promise<string[]> {
+const PROVIDER_PRIORITY: Record<string, number> = {
+  ncm: 1,
+  qq: 2,
+  local: 3,
+  bili: 4,
+};
+
+const PROVIDER_LABELS: Record<string, string> = {
+  ncm: "NCM",
+  qq: "QQ",
+  bili: "Bili",
+  local: "Local",
+};
+
+function providerOrder(id: string): number {
+  return PROVIDER_PRIORITY[id] ?? 10;
+}
+
+function parseSearchQuery(rawQuery: string, enabledIds: string[]): {
+  query: string;
+  forcedProvider?: string;
+} {
+  const trimmed = rawQuery.trim();
+  const match = trimmed.match(/^([a-zA-Z0-9_-]+)\s*[:：]\s*(.+)$/);
+  if (match) {
+    const prefix = match[1].toLowerCase();
+    const rest = match[2].trim();
+    if (rest && (enabledIds.includes(prefix) || prefix in PROVIDER_PRIORITY)) {
+      return { query: rest, forcedProvider: prefix };
+    }
+  }
+  return { query: trimmed };
+}
+
+function tagTrackSource(track: Track): Track {
+  const split = splitTrackRef(track.id);
+  if (!split) return track;
+  const label = PROVIDER_LABELS[split.provider] || split.provider.toUpperCase();
+  const albumName = track.album?.name ? `[${label}] ${track.album.name}` : `[${label}]`;
+  return {
+    ...track,
+    album: {
+      ...track.album,
+      name: albumName,
+    },
+  };
+}
+
+async function resolveSearchProviders(forcedProvider?: string): Promise<string[]> {
+  if (forcedProvider) return [forcedProvider];
   const configured = (host.setting("provider") || "").trim();
   if (configured) return [configured];
   const providers = await getEnabledProviders();
   if (providers.length === 0) return ["local"];
-  // Prefer online providers (e.g. ncm) before local so results feel rich.
   const ids = providers.map((p) => p.id);
   ids.sort((a, b) => {
-    if (a === "local" && b !== "local") return 1;
-    if (b === "local" && a !== "local") return -1;
-    return a.localeCompare(b);
+    const diff = providerOrder(a) - providerOrder(b);
+    return diff !== 0 ? diff : a.localeCompare(b);
   });
   return ids;
+}
+
+const radioCoverCache = new Map<string, string>();
+
+async function enrichStationCovers(entries: YuzuRadioCatalogEntry[]): Promise<Station[]> {
+  // Fetch first track cover for static radio sources that have no cover_url (best-effort, cached).
+  const missing = entries.filter((e) => !e.cover_url && !radioCoverCache.has(e.spec)).slice(0, 6);
+  if (missing.length > 0) {
+    await Promise.allSettled(
+      missing.map(async (entry) => {
+        const res = await apiRequest<{ tracks?: YuzuTrack[] }>("/api/v1/radio/tracks", {
+          query: { source: entry.spec, limit: 1, offset: 0 },
+        });
+        const first = res.tracks?.[0];
+        if (first) {
+          const cover = trackCoverUrl(first.track_ref, first.cover_url);
+          if (cover) radioCoverCache.set(entry.spec, cover);
+        }
+      }),
+    );
+  }
+
+  const mapped: Station[] = entries.map((e) => ({
+    id: e.spec,
+    name: e.name,
+    description: e.detail || (PROVIDER_LABELS[e.provider] || e.provider),
+    imageUrl: absUrl(e.cover_url) || radioCoverCache.get(e.spec),
+  }));
+
+  // Keep stations with covers first so the featured Radio hero card always has artwork.
+  mapped.sort((a, b) => {
+    const ah = a.imageUrl ? 0 : 1;
+    const bh = b.imageUrl ? 0 : 1;
+    return ah - bh;
+  });
+  return mapped;
 }
 
 export async function home(): Promise<Browse> {
@@ -76,6 +159,7 @@ export async function home(): Promise<Browse> {
 
   const sections: BrowseSection[] = [];
 
+  let fallbackCover: string | undefined;
   if (hotRes.status === "fulfilled" && (hotRes.value.tracks?.length || 0) > 0) {
     const tracks = (hotRes.value.tracks || []).map((t) =>
       toTrack({
@@ -84,6 +168,7 @@ export async function home(): Promise<Browse> {
         artist: t.artist,
       }),
     );
+    fallbackCover = tracks[0]?.album?.imageUrl;
     sections.push({
       title: host.t("Hot Tracks"),
       pageTitle: host.t("Hot Tracks"),
@@ -100,7 +185,7 @@ export async function home(): Promise<Browse> {
       subtitle: rm.now_playing?.title
         ? `${rm.now_playing.title}${rm.now_playing.artist ? " - " + rm.now_playing.artist : ""}`
         : `${rm.listener_count || 0} ${host.t("listeners")}`,
-      imageUrl: absUrl(rm.now_playing?.cover_url),
+      imageUrl: absUrl(rm.now_playing?.cover_url) || fallbackCover,
       page: `room:${rm.id}`,
     }));
     sections.push({
@@ -122,12 +207,7 @@ export async function home(): Promise<Browse> {
   }
 
   if (radioRes.status === "fulfilled" && (radioRes.value.entries?.length || 0) > 0) {
-    const stations: Station[] = (radioRes.value.entries || []).slice(0, 8).map((e) => ({
-      id: e.spec,
-      name: e.name,
-      description: e.detail || e.provider,
-      imageUrl: absUrl(e.cover_url),
-    }));
+    const stations = (await enrichStationCovers(radioRes.value.entries || [])).slice(0, 8);
     sections.push({
       title: host.t("Radio"),
       stations,
@@ -142,13 +222,23 @@ export async function home(): Promise<Browse> {
 
 export async function browse({ page }: { page: string }): Promise<Browse> {
   if (page === "rooms") {
-    const res = await apiRequest<{ rooms?: YuzuRoomInfo[] }>("/api/v1/rooms");
-    const links: BrowseLink[] = (res.rooms || []).map((rm) => ({
+    const [res, hotRes] = await Promise.allSettled([
+      apiRequest<{ rooms?: YuzuRoomInfo[] }>("/api/v1/rooms"),
+      apiRequest<{ tracks?: Array<{ track_ref: string }> }>("/api/v1/stats/hot", {
+        query: { days: 7, limit: 1 },
+      }),
+    ]);
+    if (res.status !== "fulfilled") throw res.reason;
+    const fallbackCover =
+      hotRes.status === "fulfilled" && hotRes.value.tracks?.[0]?.track_ref
+        ? trackCoverUrl(hotRes.value.tracks[0].track_ref)
+        : undefined;
+    const links: BrowseLink[] = (res.value.rooms || []).map((rm) => ({
       title: rm.name || rm.id,
       subtitle: rm.now_playing?.title
         ? `${rm.now_playing.title}${rm.now_playing.artist ? " - " + rm.now_playing.artist : ""}`
         : `${rm.listener_count || 0} ${host.t("listeners")}`,
-      imageUrl: absUrl(rm.now_playing?.cover_url),
+      imageUrl: absUrl(rm.now_playing?.cover_url) || fallbackCover,
       page: `room:${rm.id}`,
     }));
     return {
@@ -219,28 +309,38 @@ export async function search({
   if (!query?.trim()) return {};
   if (kind === "shows") return {};
 
+  const enabled = await getEnabledProviders().catch(() => []);
+  const parsed = parseSearchQuery(query, enabled.map((p) => p.id));
+  const cleanQuery = parsed.query;
   const limit = 25;
-  const providers = await resolveSearchProviders();
+  const providers = await resolveSearchProviders(parsed.forcedProvider);
 
   if (kind === "tracks") {
     const results = await Promise.allSettled(
       providers.map((provider) =>
         apiRequest<{ tracks?: YuzuTrack[] }>("/api/v1/search", {
-          query: { q: query, provider, category: "song", limit, offset },
+          query: { q: cleanQuery, provider, category: "song", limit, offset },
         }),
       ),
     );
-    const tracks: Track[] = [];
-    const seen = new Set<string>();
+    const buckets: Track[][] = [];
     let more = false;
     for (const r of results) {
       if (r.status !== "fulfilled") continue;
       const list = r.value.tracks || [];
       if (list.length >= limit) more = true;
-      for (const item of list) {
-        if (seen.has(item.track_ref)) continue;
-        seen.add(item.track_ref);
-        tracks.push(toTrack(item));
+      buckets.push(list.map((item) => tagTrackSource(toTrack(item))));
+    }
+    // Interleave results across providers (round-robin) so one provider never dominates.
+    const tracks: Track[] = [];
+    const seen = new Set<string>();
+    const maxLen = buckets.reduce((m, b) => Math.max(m, b.length), 0);
+    for (let i = 0; i < maxLen; i++) {
+      for (const bucket of buckets) {
+        const item = bucket[i];
+        if (!item || seen.has(item.id)) continue;
+        seen.add(item.id);
+        tracks.push(item);
       }
     }
     return { tracks, more };
@@ -255,7 +355,7 @@ export async function search({
   const results = await Promise.allSettled(
     providers.map(async (provider) => {
       const res = await apiRequest<{ results?: YuzuSearchResult[] }>("/api/v1/search", {
-        query: { q: query, provider, category, limit, offset },
+        query: { q: cleanQuery, provider, category, limit, offset },
       });
       return { provider, list: res.results || [] };
     }),
@@ -485,12 +585,7 @@ const stationOffsets = new Map<string, number>();
 
 export async function stations(): Promise<Station[]> {
   const res = await apiRequest<{ entries?: YuzuRadioCatalogEntry[] }>("/api/v1/radio/catalog");
-  return (res.entries || []).map((e) => ({
-    id: e.spec,
-    name: e.name,
-    description: e.detail || e.provider,
-    imageUrl: absUrl(e.cover_url),
-  }));
+  return enrichStationCovers(res.entries || []);
 }
 
 export async function stationNext({ id }: { id: string }): Promise<Track[]> {

@@ -313,7 +313,50 @@ async function getEnabledProviders() {
   cachedProvidersAt = now;
   return cachedProviders;
 }
-async function resolveSearchProviders() {
+var PROVIDER_PRIORITY = {
+  ncm: 1,
+  qq: 2,
+  local: 3,
+  bili: 4
+};
+var PROVIDER_LABELS = {
+  ncm: "NCM",
+  qq: "QQ",
+  bili: "Bili",
+  local: "Local"
+};
+function providerOrder(id) {
+  return PROVIDER_PRIORITY[id] ?? 10;
+}
+function parseSearchQuery(rawQuery, enabledIds) {
+  const trimmed = rawQuery.trim();
+  const match = trimmed.match(/^([a-zA-Z0-9_-]+)\s*[:：]\s*(.+)$/);
+  if (match) {
+    const prefix = match[1].toLowerCase();
+    const rest = match[2].trim();
+    if (rest && (enabledIds.includes(prefix) || (prefix in PROVIDER_PRIORITY))) {
+      return { query: rest, forcedProvider: prefix };
+    }
+  }
+  return { query: trimmed };
+}
+function tagTrackSource(track) {
+  const split = splitTrackRef(track.id);
+  if (!split)
+    return track;
+  const label = PROVIDER_LABELS[split.provider] || split.provider.toUpperCase();
+  const albumName = track.album?.name ? `[${label}] ${track.album.name}` : `[${label}]`;
+  return {
+    ...track,
+    album: {
+      ...track.album,
+      name: albumName
+    }
+  };
+}
+async function resolveSearchProviders(forcedProvider) {
+  if (forcedProvider)
+    return [forcedProvider];
   const configured = (host.setting("provider") || "").trim();
   if (configured)
     return [configured];
@@ -322,13 +365,39 @@ async function resolveSearchProviders() {
     return ["local"];
   const ids = providers.map((p) => p.id);
   ids.sort((a, b) => {
-    if (a === "local" && b !== "local")
-      return 1;
-    if (b === "local" && a !== "local")
-      return -1;
-    return a.localeCompare(b);
+    const diff = providerOrder(a) - providerOrder(b);
+    return diff !== 0 ? diff : a.localeCompare(b);
   });
   return ids;
+}
+var radioCoverCache = new Map;
+async function enrichStationCovers(entries) {
+  const missing = entries.filter((e) => !e.cover_url && !radioCoverCache.has(e.spec)).slice(0, 6);
+  if (missing.length > 0) {
+    await Promise.allSettled(missing.map(async (entry) => {
+      const res = await apiRequest("/api/v1/radio/tracks", {
+        query: { source: entry.spec, limit: 1, offset: 0 }
+      });
+      const first = res.tracks?.[0];
+      if (first) {
+        const cover = trackCoverUrl(first.track_ref, first.cover_url);
+        if (cover)
+          radioCoverCache.set(entry.spec, cover);
+      }
+    }));
+  }
+  const mapped = entries.map((e) => ({
+    id: e.spec,
+    name: e.name,
+    description: e.detail || (PROVIDER_LABELS[e.provider] || e.provider),
+    imageUrl: absUrl(e.cover_url) || radioCoverCache.get(e.spec)
+  }));
+  mapped.sort((a, b) => {
+    const ah = a.imageUrl ? 0 : 1;
+    const bh = b.imageUrl ? 0 : 1;
+    return ah - bh;
+  });
+  return mapped;
 }
 async function home() {
   const [hotRes, playlistsRes, roomsRes, radioRes] = await Promise.allSettled([
@@ -338,12 +407,14 @@ async function home() {
     apiRequest("/api/v1/radio/catalog")
   ]);
   const sections = [];
+  let fallbackCover;
   if (hotRes.status === "fulfilled" && (hotRes.value.tracks?.length || 0) > 0) {
     const tracks = (hotRes.value.tracks || []).map((t) => toTrack({
       track_ref: t.track_ref,
       title: t.title,
       artist: t.artist
     }));
+    fallbackCover = tracks[0]?.album?.imageUrl;
     sections.push({
       title: host.t("Hot Tracks"),
       pageTitle: host.t("Hot Tracks"),
@@ -357,7 +428,7 @@ async function home() {
     const links = rooms.map((rm) => ({
       title: rm.name || rm.id,
       subtitle: rm.now_playing?.title ? `${rm.now_playing.title}${rm.now_playing.artist ? " - " + rm.now_playing.artist : ""}` : `${rm.listener_count || 0} ${host.t("listeners")}`,
-      imageUrl: absUrl(rm.now_playing?.cover_url),
+      imageUrl: absUrl(rm.now_playing?.cover_url) || fallbackCover,
       page: `room:${rm.id}`
     }));
     sections.push({
@@ -377,12 +448,7 @@ async function home() {
     });
   }
   if (radioRes.status === "fulfilled" && (radioRes.value.entries?.length || 0) > 0) {
-    const stations = (radioRes.value.entries || []).slice(0, 8).map((e) => ({
-      id: e.spec,
-      name: e.name,
-      description: e.detail || e.provider,
-      imageUrl: absUrl(e.cover_url)
-    }));
+    const stations = (await enrichStationCovers(radioRes.value.entries || [])).slice(0, 8);
     sections.push({
       title: host.t("Radio"),
       stations
@@ -395,11 +461,19 @@ async function home() {
 }
 async function browse({ page }) {
   if (page === "rooms") {
-    const res = await apiRequest("/api/v1/rooms");
-    const links = (res.rooms || []).map((rm) => ({
+    const [res, hotRes] = await Promise.allSettled([
+      apiRequest("/api/v1/rooms"),
+      apiRequest("/api/v1/stats/hot", {
+        query: { days: 7, limit: 1 }
+      })
+    ]);
+    if (res.status !== "fulfilled")
+      throw res.reason;
+    const fallbackCover = hotRes.status === "fulfilled" && hotRes.value.tracks?.[0]?.track_ref ? trackCoverUrl(hotRes.value.tracks[0].track_ref) : undefined;
+    const links = (res.value.rooms || []).map((rm) => ({
       title: rm.name || rm.id,
       subtitle: rm.now_playing?.title ? `${rm.now_playing.title}${rm.now_playing.artist ? " - " + rm.now_playing.artist : ""}` : `${rm.listener_count || 0} ${host.t("listeners")}`,
-      imageUrl: absUrl(rm.now_playing?.cover_url),
+      imageUrl: absUrl(rm.now_playing?.cover_url) || fallbackCover,
       page: `room:${rm.id}`
     }));
     return {
@@ -449,14 +523,16 @@ async function search({
     return {};
   if (kind === "shows")
     return {};
+  const enabled = await getEnabledProviders().catch(() => []);
+  const parsed = parseSearchQuery(query, enabled.map((p) => p.id));
+  const cleanQuery = parsed.query;
   const limit = 25;
-  const providers = await resolveSearchProviders();
+  const providers = await resolveSearchProviders(parsed.forcedProvider);
   if (kind === "tracks") {
     const results2 = await Promise.allSettled(providers.map((provider) => apiRequest("/api/v1/search", {
-      query: { q: query, provider, category: "song", limit, offset }
+      query: { q: cleanQuery, provider, category: "song", limit, offset }
     })));
-    const tracks = [];
-    const seen = new Set;
+    const buckets = [];
     let more2 = false;
     for (const r of results2) {
       if (r.status !== "fulfilled")
@@ -464,11 +540,18 @@ async function search({
       const list = r.value.tracks || [];
       if (list.length >= limit)
         more2 = true;
-      for (const item of list) {
-        if (seen.has(item.track_ref))
+      buckets.push(list.map((item) => tagTrackSource(toTrack(item))));
+    }
+    const tracks = [];
+    const seen = new Set;
+    const maxLen = buckets.reduce((m, b) => Math.max(m, b.length), 0);
+    for (let i = 0;i < maxLen; i++) {
+      for (const bucket of buckets) {
+        const item = bucket[i];
+        if (!item || seen.has(item.id))
           continue;
-        seen.add(item.track_ref);
-        tracks.push(toTrack(item));
+        seen.add(item.id);
+        tracks.push(item);
       }
     }
     return { tracks, more: more2 };
@@ -481,7 +564,7 @@ async function search({
   const category = catMap[kind];
   const results = await Promise.allSettled(providers.map(async (provider) => {
     const res = await apiRequest("/api/v1/search", {
-      query: { q: query, provider, category, limit, offset }
+      query: { q: cleanQuery, provider, category, limit, offset }
     });
     return { provider, list: res.results || [] };
   }));
@@ -680,12 +763,7 @@ async function recent() {
 var stationOffsets = new Map;
 async function stations() {
   const res = await apiRequest("/api/v1/radio/catalog");
-  return (res.entries || []).map((e) => ({
-    id: e.spec,
-    name: e.name,
-    description: e.detail || e.provider,
-    imageUrl: absUrl(e.cover_url)
-  }));
+  return enrichStationCovers(res.entries || []);
 }
 async function stationNext({ id }) {
   const offset = stationOffsets.get(id) || 0;
