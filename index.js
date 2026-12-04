@@ -365,6 +365,7 @@ var latestPlayback = null;
 var latestQueue = [];
 var latestVolume = 100;
 var queueSnapshotChunks = [];
+var queuePatchOps = [];
 var refSeq = 0;
 var pendingCalls = new Map;
 function serverNowMs() {
@@ -500,39 +501,37 @@ function toWsUrl(base) {
     return base.replace(/^https:\/\//i, "wss://") + "/ws/v1";
   return base.replace(/^http:\/\//i, "ws://") + "/ws/v1";
 }
-function applyQueuePatch(patch) {
-  switch (patch.op) {
-    case "add":
-      if (patch.entries && patch.entries.length > 0) {
-        latestQueue = [...latestQueue, ...patch.entries];
-      } else if (patch.entry) {
-        latestQueue = [...latestQueue, patch.entry];
-      }
-      break;
-    case "remove":
-      if (patch.entry_id) {
-        latestQueue = latestQueue.filter((e) => e.entry_id !== patch.entry_id);
-      }
-      break;
-    case "move":
-      if (patch.entry_id && typeof patch.to_index === "number") {
-        const idx = latestQueue.findIndex((e) => e.entry_id === patch.entry_id);
-        if (idx >= 0) {
-          const next = [...latestQueue];
-          const [moved] = next.splice(idx, 1);
-          const to = Math.max(0, Math.min(next.length, patch.to_index));
-          next.splice(to, 0, moved);
-          latestQueue = next;
+function applyQueuePatchOps(ops) {
+  let next = [...latestQueue];
+  for (const op of ops) {
+    switch (op.op) {
+      case "add":
+        if (op.item) {
+          const idx = typeof op.index === "number" ? Math.max(0, Math.min(next.length, op.index)) : next.length;
+          next.splice(idx, 0, op.item);
         }
-      }
-      break;
-    case "clear":
-      latestQueue = [];
-      break;
-    case "pop":
-      latestQueue = latestQueue.slice(1);
-      break;
+        break;
+      case "remove":
+        if (op.entry_id) {
+          next = next.filter((e) => e.entry_id !== op.entry_id);
+        }
+        break;
+      case "move":
+        if (op.entry_id && typeof op.to_index === "number") {
+          const idx = next.findIndex((e) => e.entry_id === op.entry_id);
+          if (idx >= 0) {
+            const [moved] = next.splice(idx, 1);
+            const to = Math.max(0, Math.min(next.length, op.to_index));
+            next.splice(to, 0, moved);
+          }
+        }
+        break;
+      case "clear":
+        next = [];
+        break;
+    }
   }
+  latestQueue = next;
 }
 async function runWsLoop(gen, roomId) {
   let backoffMs = 1000;
@@ -582,24 +581,28 @@ async function runWsLoop(gen, roomId) {
             }
           } else if (msg.type === "queue.snapshot") {
             const snap = msg.data;
-            const entries = snap?.entries || snap?.items || [];
-            if (!snap?.total_chunks || snap.total_chunks <= 1) {
-              latestQueue = entries;
+            if ((snap?.part || 0) === 0) {
+              queueSnapshotChunks = [];
+            }
+            if (snap?.items?.length) {
+              queueSnapshotChunks.push(...snap.items);
+            }
+            if (snap?.done !== false) {
+              latestQueue = queueSnapshotChunks;
+              queueSnapshotChunks = [];
               emitNow(roomId);
-            } else {
-              if ((snap.chunk_index || 0) === 0)
-                queueSnapshotChunks = [];
-              queueSnapshotChunks.push(...entries);
-              if ((snap.chunk_index || 0) + 1 >= snap.total_chunks) {
-                latestQueue = queueSnapshotChunks;
-                queueSnapshotChunks = [];
-                emitNow(roomId);
-              }
             }
           } else if (msg.type === "queue.patch") {
             const patch = msg.data;
-            if (patch) {
-              applyQueuePatch(patch);
+            if ((patch?.part || 0) === 0) {
+              queuePatchOps = [];
+            }
+            if (patch?.ops?.length) {
+              queuePatchOps.push(...patch.ops);
+            }
+            if (patch?.done !== false) {
+              applyQueuePatchOps(queuePatchOps);
+              queuePatchOps = [];
               emitNow(roomId);
             }
           }
