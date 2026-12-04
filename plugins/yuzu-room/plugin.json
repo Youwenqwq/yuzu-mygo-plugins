@@ -1,0 +1,106 @@
+{
+  "id": "yuzu-room",
+  "name": "Yuzu Room",
+  "version": "0.1.0",
+  "minAppVersion": "0.1.8",
+  "main": "index.js",
+  "playback": "remote",
+  "permissions": {
+    "network": ["*"],
+    "process": ["yuzu-agent", "bin/yuzu-agent*"],
+    "requestHeaders": [
+      {
+        "hosts": ["{setting:server}"],
+        "kinds": ["image"],
+        "headers": {
+          "authorization": "Bearer {storage:token}"
+        }
+      }
+    ]
+  },
+  "settings": [
+    {
+      "key": "server",
+      "label": "Server URL",
+      "help": "Yuzu Jukebox server base URL, e.g. http://127.0.0.1:8080"
+    },
+    {
+      "key": "roomId",
+      "label": "Default room ID",
+      "help": "Room ID to control (e.g. lobby). You can also switch rooms from the device picker."
+    },
+    {
+      "key": "playAction",
+      "label": "Click-to-play behavior",
+      "type": "select",
+      "help": "What happens when you click a track in MyGo Music.",
+      "options": [
+        { "value": "enqueue", "label": "Append to room queue" },
+        { "value": "playNext", "label": "Queue & play immediately (controller)" },
+        { "value": "replace", "label": "Replace room queue (controller)" }
+      ]
+    },
+    {
+      "key": "authMode",
+      "label": "Sign-in method",
+      "type": "select",
+      "help": "Choose Guest password, manual Session Token, or OIDC (reserved).",
+      "options": [
+        { "value": "guest", "label": "Guest / Admin password" },
+        { "value": "token", "label": "Manual Session Token" },
+        { "value": "oidc", "label": "OIDC (Reserved)" }
+      ]
+    },
+    {
+      "key": "name",
+      "label": "Display name",
+      "help": "Guest display name (defaults to mygo-music)."
+    },
+    {
+      "key": "password",
+      "label": "Admin password",
+      "type": "password",
+      "help": "Optional admin password for Guest mode."
+    },
+    {
+      "key": "token",
+      "label": "Session token",
+      "type": "password",
+      "help": "Used when Sign-in method is Manual Session Token."
+    },
+    {
+      "key": "provider",
+      "label": "Search provider",
+      "type": "select",
+      "help": "Which Yuzu provider to search.",
+      "options": [
+        { "value": "", "label": "All enabled providers" },
+        { "value": "ncm", "label": "NetEase Cloud Music (ncm)" },
+        { "value": "local", "label": "Local media (local)" }
+      ]
+    },
+    {
+      "key": "localAgent",
+      "label": "Local synchronized playback (yuzu-agent)",
+      "type": "boolean",
+      "help": "Spawn yuzu-agent locally so this computer also plays room audio in sync (requires MPV and process permission)."
+    },
+    {
+      "key": "agentBinary",
+      "label": "yuzu-agent binary",
+      "help": "Command name on PATH (default: yuzu-agent) or bin/yuzu-agent inside the plugin folder."
+    },
+    {
+      "key": "playerKey",
+      "label": "Player key",
+      "type": "password",
+      "help": "Persistent Player key (yzp_...) bound to your room for local yuzu-agent playback."
+    }
+  ],
+  "navigation": [
+    { "builtin": "home" },
+    { "title": "Rooms", "page": "rooms", "icon": "radio" },
+    { "title": "Hot Tracks", "page": "hot", "icon": "chart" },
+    { "builtin": "stations" }
+  ]
+}
