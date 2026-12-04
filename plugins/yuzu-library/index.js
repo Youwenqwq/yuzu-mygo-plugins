@@ -694,19 +694,65 @@ async function album({ id }) {
 async function artist({
   id
 }) {
+  let providerId = "";
+  let entityId = "";
+  let artistName = id;
+  let avatarUrl;
   const split = splitTrackRef(id);
-  if (!split)
+  if (split) {
+    providerId = split.provider;
+    entityId = split.rawId;
+  } else {
+    const prof = await apiRequest(`/api/v1/artists/${encodeURIComponent(id)}`).catch(() => null);
+    if (prof?.artist) {
+      artistName = prof.artist.name || id;
+      providerId = prof.artist.provider || "";
+      entityId = prof.artist.entity_id || "";
+      avatarUrl = absUrl(prof.artist.avatar_url);
+    }
+  }
+  if (!providerId || !entityId) {
     throw fail("unavailable", "Artist details not available");
-  const res = await apiRequest("/api/v1/search/entity", {
-    query: { provider: split.provider, category: "artist", id: split.rawId, limit: 50, offset: 0 }
-  });
-  const tracks = (res.tracks || []).map(toTrack);
+  }
+  const [tracksRes, albumsRes, profileRes] = await Promise.allSettled([
+    apiRequest("/api/v1/search/entity", {
+      query: { provider: providerId, category: "artist", id: entityId, into: "tracks", limit: 50, offset: 0 }
+    }),
+    apiRequest("/api/v1/search/entity", {
+      query: { provider: providerId, category: "artist", id: entityId, into: "albums", limit: 30, offset: 0 }
+    }),
+    avatarUrl ? Promise.resolve(null) : apiRequest(`/api/v1/artists/${encodeURIComponent(artistName)}`, {
+      query: { provider: providerId, entity_id: entityId }
+    })
+  ]);
+  const tracks = tracksRes.status === "fulfilled" ? (tracksRes.value.tracks || []).map(toTrack) : [];
+  const albums = albumsRes.status === "fulfilled" ? (albumsRes.value.results || []).filter((item) => item.entity_id).map((item) => ({
+    id: `${providerId}:${item.entity_id}`,
+    name: item.name || item.entity_id,
+    imageUrl: absUrl(item.cover_url),
+    artists: item.detail ? [{ id: item.detail, name: item.detail }] : undefined
+  })) : [];
+  if (profileRes.status === "fulfilled" && profileRes.value?.artist) {
+    if (profileRes.value.artist.name && profileRes.value.artist.name !== id) {
+      artistName = profileRes.value.artist.name;
+    }
+    if (profileRes.value.artist.avatar_url) {
+      avatarUrl = absUrl(profileRes.value.artist.avatar_url);
+    }
+  }
+  if (artistName === id || artistName === entityId) {
+    const matched = tracks[0]?.artists?.find((a) => a.id === id) || tracks[0]?.artists?.[0];
+    if (matched?.name)
+      artistName = matched.name;
+  }
   return {
     artist: {
       id,
-      name: tracks[0]?.artists?.[0]?.name || split.rawId
+      name: artistName,
+      imageUrl: avatarUrl || tracks[0]?.album?.imageUrl
     },
-    tracks
+    tracks,
+    albums: albums.length > 0 ? albums : undefined
   };
 }
 async function playlists() {
