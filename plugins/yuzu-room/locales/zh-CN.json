@@ -24,6 +24,8 @@
   "Which Yuzu provider to search.": "指定在 Yuzu 中搜索的音源。",
   "All enabled providers": "全部已启用音源",
   "NetEase Cloud Music (ncm)": "网易云音乐 (ncm)",
+  "QQ Music (qq)": "QQ 音乐 (qq)",
+  "Bilibili (bili)": "哔哩哔哩 (bili)",
   "Local media (local)": "本地上传媒体 (local)",
   "Local synchronized playback (yuzu-agent)": "本机同步出声（yuzu-agent）",
   "Spawn yuzu-agent locally so this computer also plays room audio in sync (requires MPV and process permission).": "开启后自动拉起本机 yuzu-agent，让当前电脑作为同步音箱播放房间音频（需安装 MPV 并授予进程权限）。",

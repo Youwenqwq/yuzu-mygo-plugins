@@ -237,9 +237,14 @@ export async function remotePlay({
 
   if (action === "replace") {
     const ordered = ids.slice(start, start + 100);
-    await apiRequest(`/api/v1/rooms/${encodeURIComponent(roomId)}/queue`, {
-      method: "DELETE",
-    });
+    try {
+      await apiRequest(`/api/v1/rooms/${encodeURIComponent(roomId)}/queue`, {
+        method: "DELETE",
+      });
+    } catch (err: unknown) {
+      // Clearing an already-empty queue returns 409 conflict; safe to ignore.
+      if ((err as { status?: number })?.status !== 409) throw err;
+    }
     await apiRequest(`/api/v1/rooms/${encodeURIComponent(roomId)}/queue`, {
       method: "POST",
       body: { track_refs: ordered },
@@ -299,9 +304,14 @@ export async function remotePlay({
 
 export async function remotePause(): Promise<void> {
   const roomId = await resolveActiveRoomId();
-  await apiRequest(`/api/v1/rooms/${encodeURIComponent(roomId)}/playback/pause`, {
-    method: "POST",
-  });
+  try {
+    await apiRequest(`/api/v1/rooms/${encodeURIComponent(roomId)}/playback/pause`, {
+      method: "POST",
+    });
+  } catch (err: unknown) {
+    // Pausing an idle room returns 409 ("nothing is playing"); treat as idempotent.
+    if ((err as { status?: number })?.status !== 409) throw err;
+  }
 }
 
 export async function remoteResume(): Promise<void> {

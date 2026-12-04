@@ -55,6 +55,20 @@ function saveSession(token, identity) {
   host.storage.set(STORAGE_TOKEN, token);
   host.storage.set(STORAGE_IDENTITY, identity);
 }
+function extractErrorInfo(data) {
+  if (!data)
+    return {};
+  if (data.error && typeof data.error === "object") {
+    return {
+      code: data.error.code,
+      message: data.error.message || data.message
+    };
+  }
+  return {
+    code: typeof data.error === "string" ? data.error : undefined,
+    message: data.message || (typeof data.error === "string" ? data.error : undefined)
+  };
+}
 async function parseJsonSafe(res) {
   const text = await res.text();
   if (!text)
@@ -76,7 +90,8 @@ async function loginGuest() {
   });
   const data = await parseJsonSafe(res);
   if (!res.ok || !data?.session_token || !data?.identity) {
-    throw fail("signIn", data?.message || `Guest login failed (${res.status})`);
+    const info = extractErrorInfo(data);
+    throw fail("signIn", info.message || `Guest login failed (${res.status})`);
   }
   saveSession(data.session_token, data.identity);
   return { token: data.session_token, identity: data.identity };
@@ -95,7 +110,8 @@ async function loginWithManualToken() {
   }
   if (!res.ok) {
     const err = await parseJsonSafe(res);
-    throw new Error(err?.message || `Token verification failed (${res.status})`);
+    const info = extractErrorInfo(err);
+    throw new Error(info.message || `Token verification failed (${res.status})`);
   }
   const identity = {
     id: "token-user",
@@ -157,15 +173,19 @@ async function apiRequest(path, opts = {}) {
     return apiRequest(path, { ...opts, retryAuth: false });
   }
   const data = await parseJsonSafe(res);
+  const errInfo = extractErrorInfo(data);
   if (res.status === 401) {
     clearSession();
-    throw fail("signIn", data?.message || host.t("Session expired, please sign in again."));
+    throw fail("signIn", errInfo.message || host.t("Session expired, please sign in again."));
   }
   if (res.status === 501) {
-    throw fail("unsupported", data?.message || "Not supported");
+    throw fail("unsupported", errInfo.message || "Not supported");
   }
   if (!res.ok) {
-    throw new Error(data?.message || `Yuzu API error (${res.status})`);
+    const err = new Error(errInfo.message || `Yuzu API error (${res.status})`);
+    err.status = res.status;
+    err.apiCode = errInfo.code;
+    throw err;
   }
   return data ?? {};
 }
@@ -273,7 +293,7 @@ function toPlaylist(p, myIdentityId) {
     imageUrl: absUrl(p.cover_url),
     description: p.description || undefined,
     owner: p.bound_provider ? `${p.bound_provider}` : p.created_by || undefined,
-    trackCount: p.item_count || 0,
+    trackCount: p.track_count ?? p.item_count ?? 0,
     mine: isMine,
     saved: !isMine,
     fixed: isBound

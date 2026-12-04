@@ -183,6 +183,7 @@ export interface YuzuPlaylist {
   created_by?: string;
   bound_provider?: string;
   bound_remote_id?: string;
+  track_count?: number;
   item_count?: number;
 }
 

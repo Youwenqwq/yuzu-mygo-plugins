@@ -17,6 +17,8 @@
   "Which Yuzu provider to search.": "指定在 Yuzu 中搜索的音源。",
   "All enabled providers": "全部已启用音源",
   "NetEase Cloud Music (ncm)": "网易云音乐 (ncm)",
+  "QQ Music (qq)": "QQ 音乐 (qq)",
+  "Bilibili (bili)": "哔哩哔哩 (bili)",
   "Local media (local)": "本地上传媒体 (local)",
   "Rooms": "房间",
   "All Rooms": "所有房间",

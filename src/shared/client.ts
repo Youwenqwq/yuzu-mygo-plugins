@@ -14,6 +14,8 @@ const STORAGE_IDENTITY = "identity";
 
 export interface PluginError extends Error {
   code?: "signIn" | "setup" | "unavailable" | "unsupported";
+  status?: number;
+  apiCode?: string;
 }
 
 export function fail(
@@ -76,8 +78,22 @@ function saveSession(token: string, identity: YuzuIdentity): void {
 }
 
 interface YuzuErrorBody {
-  error?: string;
+  error?: string | { code?: string; message?: string };
   message?: string;
+}
+
+function extractErrorInfo(data: YuzuErrorBody | null): { code?: string; message?: string } {
+  if (!data) return {};
+  if (data.error && typeof data.error === "object") {
+    return {
+      code: data.error.code,
+      message: data.error.message || data.message,
+    };
+  }
+  return {
+    code: typeof data.error === "string" ? data.error : undefined,
+    message: data.message || (typeof data.error === "string" ? data.error : undefined),
+  };
 }
 
 async function parseJsonSafe<T>(res: Response): Promise<T | null> {
@@ -104,7 +120,8 @@ export async function loginGuest(): Promise<{ token: string; identity: YuzuIdent
     identity?: YuzuIdentity;
   } & YuzuErrorBody>(res);
   if (!res.ok || !data?.session_token || !data?.identity) {
-    throw fail("signIn", data?.message || `Guest login failed (${res.status})`);
+    const info = extractErrorInfo(data);
+    throw fail("signIn", info.message || `Guest login failed (${res.status})`);
   }
   saveSession(data.session_token, data.identity);
   return { token: data.session_token, identity: data.identity };
@@ -124,7 +141,8 @@ export async function loginWithManualToken(): Promise<{ token: string; identity:
   }
   if (!res.ok) {
     const err = await parseJsonSafe<YuzuErrorBody>(res);
-    throw new Error(err?.message || `Token verification failed (${res.status})`);
+    const info = extractErrorInfo(err);
+    throw new Error(info.message || `Token verification failed (${res.status})`);
   }
   const identity: YuzuIdentity = {
     id: "token-user",
@@ -203,15 +221,21 @@ export async function apiRequest<T = unknown>(
   }
 
   const data = await parseJsonSafe<T & YuzuErrorBody>(res);
+  const errInfo = extractErrorInfo(data);
   if (res.status === 401) {
     clearSession();
-    throw fail("signIn", data?.message || host.t("Session expired, please sign in again."));
+    throw fail("signIn", errInfo.message || host.t("Session expired, please sign in again."));
   }
   if (res.status === 501) {
-    throw fail("unsupported", data?.message || "Not supported");
+    throw fail("unsupported", errInfo.message || "Not supported");
   }
   if (!res.ok) {
-    throw new Error(data?.message || `Yuzu API error (${res.status})`);
+    const err = new Error(
+      errInfo.message || `Yuzu API error (${res.status})`,
+    ) as PluginError;
+    err.status = res.status;
+    err.apiCode = errInfo.code;
+    throw err;
   }
   return (data ?? ({} as T)) as T;
 }
@@ -338,7 +362,7 @@ export function toPlaylist(p: YuzuPlaylist, myIdentityId?: string): Playlist {
     imageUrl: absUrl(p.cover_url),
     description: p.description || undefined,
     owner: p.bound_provider ? `${p.bound_provider}` : p.created_by || undefined,
-    trackCount: p.item_count || 0,
+    trackCount: p.track_count ?? p.item_count ?? 0,
     mine: isMine,
     saved: !isMine,
     fixed: isBound,

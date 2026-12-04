@@ -76,6 +76,8 @@
       "options": [
         { "value": "", "label": "All enabled providers" },
         { "value": "ncm", "label": "NetEase Cloud Music (ncm)" },
+        { "value": "qq", "label": "QQ Music (qq)" },
+        { "value": "bili", "label": "Bilibili (bili)" },
         { "value": "local", "label": "Local media (local)" }
       ]
     },
