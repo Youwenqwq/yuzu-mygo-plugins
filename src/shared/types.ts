@@ -146,6 +146,7 @@ export interface YuzuIdentity {
   name: string;
   kind?: string;
   roles?: string[];
+  avatar?: string;
   avatar_url?: string;
 }
 

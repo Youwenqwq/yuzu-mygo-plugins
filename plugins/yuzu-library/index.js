@@ -96,28 +96,61 @@ async function loginGuest() {
   saveSession(data.session_token, data.identity);
   return { token: data.session_token, identity: data.identity };
 }
+async function fetchIdentityForToken(base, token) {
+  const headers = { authorization: `Bearer ${token}` };
+  const sessionRes = await fetch(`${base}/api/v1/auth/session`, { headers });
+  if (sessionRes.status === 401) {
+    throw fail("signIn", host.t("Session token is invalid or expired."));
+  }
+  if (sessionRes.ok) {
+    const data = await parseJsonSafe(sessionRes);
+    if (data?.identity?.id) {
+      return data.identity;
+    }
+  }
+  const roomsRes = await fetch(`${base}/api/v1/rooms`, { headers });
+  if (roomsRes.status === 401) {
+    throw fail("signIn", host.t("Session token is invalid or expired."));
+  }
+  if (!roomsRes.ok) {
+    const err = await parseJsonSafe(roomsRes);
+    const info = extractErrorInfo(err);
+    throw new Error(info.message || `Token verification failed (${roomsRes.status})`);
+  }
+  try {
+    const histRes = await fetch(`${base}/api/v1/history?requester=me&limit=1`, { headers });
+    if (histRes.ok) {
+      const hist = await parseJsonSafe(histRes);
+      const principalId = hist?.history?.[0]?.requested_by;
+      if (principalId) {
+        const pRes = await fetch(`${base}/api/v1/principals?q=${encodeURIComponent(principalId)}&limit=10`, { headers });
+        if (pRes.ok) {
+          const pData = await parseJsonSafe(pRes);
+          const matched = (pData?.principals || []).find((p) => p.id === principalId);
+          if (matched)
+            return matched;
+        }
+        return {
+          id: principalId,
+          name: (host.setting("name") || "").trim() || principalId,
+          kind: "token"
+        };
+      }
+    }
+  } catch {}
+  return {
+    id: "token-user",
+    name: (host.setting("name") || "").trim() || "Yuzu Token",
+    kind: "token"
+  };
+}
 async function loginWithManualToken() {
   const base = serverBaseUrl();
   const token = (host.setting("token") || "").trim();
   if (!token) {
     throw fail("setup", host.t("Enter a session token in plugin settings."));
   }
-  const res = await fetch(`${base}/api/v1/rooms`, {
-    headers: { authorization: `Bearer ${token}` }
-  });
-  if (res.status === 401) {
-    throw fail("signIn", host.t("Session token is invalid or expired."));
-  }
-  if (!res.ok) {
-    const err = await parseJsonSafe(res);
-    const info = extractErrorInfo(err);
-    throw new Error(info.message || `Token verification failed (${res.status})`);
-  }
-  const identity = {
-    id: "token-user",
-    name: (host.setting("name") || "").trim() || "Yuzu Token",
-    kind: "token"
-  };
+  const identity = await fetchIdentityForToken(base, token);
   saveSession(token, identity);
   return { token, identity };
 }
@@ -228,17 +261,26 @@ async function signOut() {
   }
   clearSession();
 }
-function account() {
+async function account() {
   const id = storedIdentity();
-  if (!id)
-    return null;
-  return toAccount(id);
+  if (id && id.id !== "token-user") {
+    return toAccount(id);
+  }
+  if (getAuthMode() === "token" && (host.setting("token") || "").trim()) {
+    try {
+      const { identity } = await loginWithManualToken();
+      return toAccount(identity);
+    } catch {
+      return id ? toAccount(id) : null;
+    }
+  }
+  return id ? toAccount(id) : null;
 }
 function toAccount(identity) {
   return {
     id: identity.id,
     name: identity.name,
-    imageUrl: absUrl(identity.avatar_url)
+    imageUrl: absUrl(identity.avatar || identity.avatar_url)
   };
 }
 function handleAuthSettingChange(key) {

@@ -127,28 +127,73 @@ export async function loginGuest(): Promise<{ token: string; identity: YuzuIdent
   return { token: data.session_token, identity: data.identity };
 }
 
+async function fetchIdentityForToken(base: string, token: string): Promise<YuzuIdentity> {
+  const headers = { authorization: `Bearer ${token}` };
+
+  // 1. Prefer GET /api/v1/auth/session when supported by the server.
+  const sessionRes = await fetch(`${base}/api/v1/auth/session`, { headers });
+  if (sessionRes.status === 401) {
+    throw fail("signIn", host.t("Session token is invalid or expired."));
+  }
+  if (sessionRes.ok) {
+    const data = await parseJsonSafe<{ identity?: YuzuIdentity }>(sessionRes);
+    if (data?.identity?.id) {
+      return data.identity;
+    }
+  }
+
+  // 2. Fallback for older servers without GET /api/v1/auth/session:
+  //    verify token via /api/v1/rooms, then infer principal via history + principals.
+  const roomsRes = await fetch(`${base}/api/v1/rooms`, { headers });
+  if (roomsRes.status === 401) {
+    throw fail("signIn", host.t("Session token is invalid or expired."));
+  }
+  if (!roomsRes.ok) {
+    const err = await parseJsonSafe<YuzuErrorBody>(roomsRes);
+    const info = extractErrorInfo(err);
+    throw new Error(info.message || `Token verification failed (${roomsRes.status})`);
+  }
+
+  try {
+    const histRes = await fetch(`${base}/api/v1/history?requester=me&limit=1`, { headers });
+    if (histRes.ok) {
+      const hist = await parseJsonSafe<{ history?: Array<{ requested_by?: string }> }>(histRes);
+      const principalId = hist?.history?.[0]?.requested_by;
+      if (principalId) {
+        const pRes = await fetch(
+          `${base}/api/v1/principals?q=${encodeURIComponent(principalId)}&limit=10`,
+          { headers },
+        );
+        if (pRes.ok) {
+          const pData = await parseJsonSafe<{ principals?: YuzuIdentity[] }>(pRes);
+          const matched = (pData?.principals || []).find((p) => p.id === principalId);
+          if (matched) return matched;
+        }
+        return {
+          id: principalId,
+          name: (host.setting("name") || "").trim() || principalId,
+          kind: "token",
+        };
+      }
+    }
+  } catch {
+    // Best-effort profile lookup.
+  }
+
+  return {
+    id: "token-user",
+    name: (host.setting("name") || "").trim() || "Yuzu Token",
+    kind: "token",
+  };
+}
+
 export async function loginWithManualToken(): Promise<{ token: string; identity: YuzuIdentity }> {
   const base = serverBaseUrl();
   const token = (host.setting("token") || "").trim();
   if (!token) {
     throw fail("setup", host.t("Enter a session token in plugin settings."));
   }
-  const res = await fetch(`${base}/api/v1/rooms`, {
-    headers: { authorization: `Bearer ${token}` },
-  });
-  if (res.status === 401) {
-    throw fail("signIn", host.t("Session token is invalid or expired."));
-  }
-  if (!res.ok) {
-    const err = await parseJsonSafe<YuzuErrorBody>(res);
-    const info = extractErrorInfo(err);
-    throw new Error(info.message || `Token verification failed (${res.status})`);
-  }
-  const identity: YuzuIdentity = {
-    id: "token-user",
-    name: (host.setting("name") || "").trim() || "Yuzu Token",
-    kind: "token",
-  };
+  const identity = await fetchIdentityForToken(base, token);
   saveSession(token, identity);
   return { token, identity };
 }
@@ -289,17 +334,27 @@ export async function signOut(): Promise<void> {
   clearSession();
 }
 
-export function account(): Account | null {
+export async function account(): Promise<Account | null> {
   const id = storedIdentity();
-  if (!id) return null;
-  return toAccount(id);
+  if (id && id.id !== "token-user") {
+    return toAccount(id);
+  }
+  if (getAuthMode() === "token" && (host.setting("token") || "").trim()) {
+    try {
+      const { identity } = await loginWithManualToken();
+      return toAccount(identity);
+    } catch {
+      return id ? toAccount(id) : null;
+    }
+  }
+  return id ? toAccount(id) : null;
 }
 
 export function toAccount(identity: YuzuIdentity): Account {
   return {
     id: identity.id,
     name: identity.name,
-    imageUrl: absUrl(identity.avatar_url),
+    imageUrl: absUrl(identity.avatar || identity.avatar_url),
   };
 }
 
